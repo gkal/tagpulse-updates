@@ -24,6 +24,9 @@ starts the runner with a repository_dispatch and reads the runner's answers):
                               send_in_steps - the package BESIDE the current one + stable/rollout-v2.json
                               to_everyone   - the ordinary publish (lists, packages, old ones removed, rollout file gone)
                               to_beta       - the ordinary publish into the BETA lists (189: a version ending in b)
+                              pull_back     - (284, job 7) the newest stable release given to everyone leaves the lists:
+                                              the release given to everyone before it is published again from its
+                                              waiting copy, exactly as it was then (its package back, the other gone)
                             ordered to the runner; then every place is read back FROM HERE by fingerprints only (file
                             lists of GitHub and Codeberg, the size-free HEAD of our download server) - no file.
                               remove        - a release that was never sent (191): the runner deletes every file of
@@ -32,12 +35,18 @@ In the runner (a GitHub Actions run; its own token pushes to GitHub, the Codeber
 secrets - all given as RP_KEY_* variables):
   runner                    one order (RP_ORDER ...): fetch the release from the waiting area, check it, and for a send
                             put it on GitHub, Codeberg and R2 and read each back; answers on RESULTS_BRANCH (Answers).
-                            A release that went out removes the waiting copies of the older ones of its channel; a
-                            remove deletes every waiting file of its version and lists the folder again (empty).
+                            A release that went out removes the waiting copies of the older ones of its channel - all
+                            but the copy of the release the three places named before it (job 7: a pull back needs it);
+                            a remove deletes every waiting file of its version and lists the folder again (empty).
+                            A pull back names the version that leaves (RP_VERSION) and the waiting copy of the release
+                            that comes back by its upload (release.yml carries one version): the runner finds its
+                            folder, checks it as for a send, and changes a place only while it names one of the two.
   make-pinned-ca            write the CA file of the pinned roots (the 5 key pins of package_signature.cpp) from the
                             system bundle; the signature check accepts a chain only if it ends at one of them.
 
-Every request e-mails the owner (Resend, as /root/tagpulse-health-alert.sh). Python standard library only;
+E-mails to the owner per request (Resend, as /root/tagpulse-health-alert.sh) are HELD - off until the owner wants them
+(2026-10-29); RP_MAIL=on switches them on. The request names the job: the mail service's front door refuses Python's
+own name ("error code: 1010", 2026-10-29). Python standard library only;
 osslsigncode + openssl + git from apt (in the runner).
 """
 import base64
@@ -59,7 +68,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-JOB_VERSION = '5 (2026-10-29, remove a prepared release)'
+JOB_VERSION = '7 (2026-12-11, pull back; the release before the newest kept waiting; e-mails held)'
 HOME = os.environ.get('RP_HOME', '/root/release-publisher')
 KEYS_FILE = os.environ.get('RP_KEYS', os.path.join(HOME, 'keys.env'))
 PINNED_CA = os.environ.get('RP_PINNED_CA', os.path.join(HOME, 'pinned-roots.pem'))
@@ -78,7 +87,9 @@ RESULT_FILE = os.environ.get('RP_RESULT', 'result.json')
 # GitHub ends a run 25 minutes after it began (release.yml), and a run begins no later than start_by: the host's wait
 # outlasts both, so when it gives up the run is over.
 RUNNER_WAIT_S = int(os.environ.get('RP_RUNNER_WAIT_S', '2400'))
-ORDERS = ('check', 'send_in_steps', 'to_everyone', 'to_beta', 'remove')
+ORDERS = ('check', 'send_in_steps', 'to_everyone', 'to_beta', 'remove', 'pull_back')
+# The presses after which the lists name exactly the release published (the rollout file of the steps is gone).
+WHOLE_LISTS = ('to_everyone', 'pull_back')
 # The runner's keys (RP_KEY_<name>: its own token as GITHUB_TOKEN, the rest the feed repository's secrets). Never
 # printed; the run's log is masked by GitHub as well.
 RUNNER_KEYS = ('GITHUB_TOKEN', 'CODEBERG_TOKEN', 'R2_ENDPOINT', 'R2_BUCKET', 'R2_FEED_PREFIX', 'R2_ACCESS_KEY_ID',
@@ -87,9 +98,12 @@ DB_CONTAINER = os.environ.get('RP_DB_CONTAINER', 'supabase-db')   # exact name: 
 DB_USER = os.environ.get('RP_DB_USER', 'supabase_admin')
 LOCK_FILE = os.environ.get('RP_LOCK', '/run/lock/release-publisher.lock')   # register and run never overlap
 MAIL_ENV = os.environ.get('RP_MAIL_ENV', '/root/supabase/docker/.env')
-MAIL_ON = os.environ.get('RP_MAIL', 'on') == 'on'
+# E-mails are held (owner 2026-10-29: "we dont need them for the time been because we will be here and looking what is
+# going on. so no email for that time please hold them for later on"): none is sent unless RP_MAIL=on.
+MAIL_ON = os.environ.get('RP_MAIL', 'off') == 'on'
 MAIL_TO = 'info@tagpulse.ai'
 MAIL_FROM = 'TagPulse Releases <alerts@tagpulse.ai>'
+MAIL_API = os.environ.get('RP_MAIL_API', 'https://api.resend.com/emails')
 ROLLOUT_FILE = 'rollout-v2.json'            # = kRolloutFileName in Core/service-engine/staged_rollout.h
 REGISTRY_NUMBER = '069222103000'            # = kCompanyRegistryNumber in Core/shared-utils/src/package_signature.cpp
 # = kRootKeyPins in package_signature.cpp: SHA-256 of each pinned root's public key (SubjectPublicKeyInfo).
@@ -465,16 +479,29 @@ class WaitingArea:
         with open(os.path.join(dest, 'release.json'), 'wb') as out:
             out.write(release_bytes)
 
-    def clear_sent(self, version):
+    def version_of_upload(self, upload):
+        """The release a waiting copy holds, found by its upload (WAIT_PREFIX/<version>/<upload>/): exactly one version
+        folder may hold it. A pull back names the copy of the release that comes back this way - release.yml carries
+        one version only, the one that leaves the lists."""
+        found = {k.split('/')[1] for k in self._keys(f'{WAIT_PREFIX}/')
+                 if len(k.split('/')) >= 4 and k.split('/')[2] == upload}
+        if not found:
+            raise Refused(f'the waiting copy {upload} is no longer in the waiting area - that release cannot be sent again')
+        if len(found) > 1 or not VERSION_RE.match(next(iter(found))):
+            raise Refused(f'the waiting copy {upload} is not one release ({", ".join(sorted(found))})')
+        return found.pop()
+
+    def clear_sent(self, version, keep):
         """After `version` went out: every waiting copy of its channel BELOW it is removed - none of them can be sent any
-        more (each place refuses a version that is not newer than the one it gives everyone). Its own copy stays until
-        a newer one goes out: the Hetzner host's own read-back may still fail this send, and a repeated press needs it.
-        Returns how many files went."""
+        more (each place refuses a version that is not newer than the one it gives everyone) - except the copies of
+        `keep`, the release the three places named before this send: a pull back (284) publishes it again. Its own copy
+        stays until a newer one goes out: the Hetzner host's own read-back may still fail this send, and a repeated
+        press needs it. Returns how many files went."""
         removed = 0
         for key in self._keys(f'{WAIT_PREFIX}/'):
             parts = key.split('/')
             if (len(parts) < 4 or not VERSION_RE.match(parts[1]) or channel_of(parts[1]) != channel_of(version)
-                    or version_key(parts[1]) >= version_key(version)):
+                    or version_key(parts[1]) >= version_key(version) or parts[1] == keep):
                 continue
             code, _h, _b = self.s3._request('DELETE', key)
             if code not in (200, 204, 404):
@@ -543,7 +570,9 @@ def cmd_runner():
         copy_named = (HEX[32].match(upload) and HEX[64].match(release_sha)) if order != 'remove' else upload == release_sha == ''
         if (order not in ORDERS or not VERSION_RE.match(version) or not copy_named
                 or not HEX[32].match(nonce) or not re.match(r'^[0-9]{10}$', start_by)
-                or (open_rollout and not VERSION_RE.match(open_rollout))):
+                or (open_rollout and not VERSION_RE.match(open_rollout))
+                # 284: a pull back is for a stable release, with no release in steps open.
+                or (order == 'pull_back' and (channel_of(version) != 'stable' or open_rollout))):
             raise Refused('the order is not one this runner carries out')
         keys = keys_from_env()
         answers = Answers(keys.get('GITHUB_TOKEN', ''))
@@ -558,19 +587,28 @@ def cmd_runner():
             result['says'] = f'{gone} file(s) of {version} removed from the waiting area at Cloudflare - none is left'
             return
         with tempfile.TemporaryDirectory(prefix='rp-release-') as d:
-            WaitingArea(keys).fetch(version, upload, release_sha, d)
+            area = WaitingArea(keys)
+            # The release the copy holds: the order's version - for a pull back the release that comes back, found by
+            # its upload, a stable release older than the one that leaves.
+            send = version
+            if order == 'pull_back':
+                send = area.version_of_upload(upload)
+                if channel_of(send) != 'stable' or version_key(send) >= version_key(version):
+                    raise Refused(f'the waiting copy {upload} holds {send} - not a stable release before {version}')
+                result['to_version'] = send
+            area.fetch(send, upload, release_sha, d)
             got, _meta, _manifest = check_copy(d)
-            if got != version:
-                raise Refused(f'the waiting copy is {got}, not {version}')
+            if got != send:
+                raise Refused(f'the waiting copy is {got}, not {send}')
             try:
-                result['check_ok'], result['says'] = True, check_signature(d, version)
+                result['check_ok'], result['says'] = True, check_signature(d, send)
             except Refused as e:
                 result['check_ok'], result['says'] = False, str(e)
             if order == 'check':
                 result['ok'] = True
                 return
             if not result['check_ok']:
-                raise Refused(f'{version} did not pass the signature check: {result["says"]}')
+                raise Refused(f'{send} did not pass the signature check: {result["says"]}')
             # The order must fit the release's channel (189 refuses the others before they are queued, the Hetzner
             # host again before it orders; checked here as well, where the keys are).
             if (order == 'to_beta') != (channel_of(version) == 'beta'):
@@ -581,7 +619,7 @@ def cmd_runner():
                 raise Refused('the runner has no key for: ' + ', '.join(missing))
             if not os.path.exists(PINNED_CA) or shutil.which('osslsigncode') is None:
                 raise Refused('the runner has no signature checker')
-            guard = feed_guard(d, version, order, open_rollout)
+            guard = pull_back_guard(version, send) if order == 'pull_back' else feed_guard(d, version, order, open_rollout)
             # One place after the other, and the first that fails stops the rest: pressing the button again repeats
             # the request, and a place that already holds the release says so and is read back again.
             ok = True
@@ -591,7 +629,7 @@ def cmd_runner():
                     continue
                 place = places[name]
                 try:
-                    said = place.publish(d, version, order, guard)
+                    said = place.publish(d, send, order, guard)
                     result['places'][name] = {'state': 'uploaded', 'says': said}
                     said = f'{said}; {place.read_back()}'
                     result['places'][name] = {'state': 'ok', 'says': said}
@@ -600,13 +638,24 @@ def cmd_runner():
                     result['places'][name] = {'state': 'failed', 'says': str(e)}
             result['ok'] = ok
             result['says'] = 'all three places confirmed' if ok else 'not every place confirmed'
+            if ok and order == 'pull_back':
+                # Nothing is tidied: the copy of the release that leaves goes with the next release's tidy.
+                result['says'] = f'all three places confirmed: they name {send} again, {version} is off them'
             if ok and order in ('to_everyone', 'to_beta'):
-                # Tidying only: the release is out whatever this says, and the next release tries again.
-                try:
-                    gone = WaitingArea(keys).clear_sent(version)
-                    result['says'] += f'; {gone} waiting file(s) of {channel_of(version)} releases before {version} removed'
-                except Refused as e:
-                    result['says'] += f'; the waiting copies stay until the next release ({e})'
+                # Tidying only: the release is out whatever this says, and the next release tries again. Said apart
+                # ('tidy'): the Hetzner host adds it to what the pop-up shows.
+                keep = guard.named_before()
+                if keep is None:
+                    result['tidy'] = ('the waiting copies stay until the next release (the three places did not all '
+                                      'name one earlier release before this send)')
+                else:
+                    try:
+                        gone = area.clear_sent(version, keep)
+                        result['tidy'] = (f'{gone} waiting file(s) of {channel_of(version)} releases before {version} '
+                                          f'removed - {keep} kept (a pull back would bring it back)')
+                    except Refused as e:
+                        result['tidy'] = f'the waiting copies stay until the next release ({e})'
+                result['says'] += f'; {result["tidy"]}'
     except Refused as e:
         result['ok'], result['says'] = False, str(e)
     except Exception as e:      # whatever stopped it is reported to the dashboard, never lost
@@ -805,7 +854,7 @@ def _read_back_once(keys, cand, version, action, name):
         want[zip_rel] = files[zip_rel]
         if name in ('github', 'r2'):
             want.update({rel: f for rel, f in files.items() if rel.startswith('packages/')})
-        if action == 'to_everyone':
+        if action in WHOLE_LISTS:
             want[ROLLOUT_FILE] = None
     bad = []
     if name in ('github', 'codeberg'):
@@ -890,7 +939,7 @@ class GitPlace:
                         os.remove(os.path.join(v1, old))
                     for f in os.listdir(os.path.join(release_dir, 'packages')):
                         shutil.copyfile(os.path.join(release_dir, 'packages', f), os.path.join(v1, f))
-                if action == 'to_everyone' and os.path.exists(os.path.join(ch, ROLLOUT_FILE)):
+                if action in WHOLE_LISTS and os.path.exists(os.path.join(ch, ROLLOUT_FILE)):
                     os.remove(os.path.join(ch, ROLLOUT_FILE))
                 msg = f'release v{version}'
             status = self._git(['status', '--porcelain'], tmp).stdout.strip()
@@ -913,12 +962,12 @@ class GitPlace:
                     self._git(['push', '-q', 'origin', self.branch], tmp)
                 said = f'{self.name}: {msg} pushed'
             # What this place must hold now: every file of the channel exactly as committed (git blob), and the
-            # rollout file gone once the release went to everyone.
+            # rollout file gone once the release went to everyone (or a pull back put the one before back).
             self.expected = {}
             for line in self._git(['ls-tree', '-r', 'HEAD', '--', channel], tmp).stdout.splitlines():
                 meta, rel = line.split('	', 1)
                 self.expected[rel] = meta.split()[2]
-            if action == 'to_everyone':
+            if action in WHOLE_LISTS:
                 self.expected[f'{channel}/{ROLLOUT_FILE}'] = None
             return said
 
@@ -1067,7 +1116,7 @@ class S3Place:
         self._put('manifest.textproto', os.path.join(release_dir, 'manifest.textproto'), 'text/plain')
         self._put('manifest-v2.json', os.path.join(release_dir, 'manifest-v2.json'), 'application/json')
         self._public_check('manifest-v2.json', os.path.join(release_dir, 'manifest-v2.json'))
-        if action == 'to_everyone':
+        if action in WHOLE_LISTS:
             self._delete(self._key(ROLLOUT_FILE))
             self._public_check(ROLLOUT_FILE, None)
         removed = 0
@@ -1143,10 +1192,15 @@ def mail(subject, text):
         log('mail: no RESEND_API_KEY - not sent')
         return
     body = json.dumps({'from': MAIL_FROM, 'to': [MAIL_TO], 'subject': subject, 'text': text}).encode()
-    req = urllib.request.Request('https://api.resend.com/emails', data=body, method='POST',
-                                 headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
+    # Named like the job's other web calls: sent with Python's own name, the mail service's front door answered 403
+    # "error code: 1010" to every e-mail (2026-10-29, the first live presses).
+    req = urllib.request.Request(MAIL_API, data=body, method='POST',
+                                 headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json',
+                                          'User-Agent': 'tagpulse-release-publisher'})
     try:
         urllib.request.urlopen(req, timeout=20).read()
+    except urllib.error.HTTPError as e:   # the service's own words say why (they never hold the key)
+        log(f'mail failed: HTTP {e.code}: {" ".join(e.read()[:300].decode("utf-8", "replace").split())}')
     except Exception as e:          # a lost e-mail must never stop a release - it is logged
         log(f'mail failed: {e}')
 
@@ -1158,14 +1212,17 @@ def feed_guard(release_dir, version, action, open_rollout):
     of the release in steps that is still open, '' for none): a withdrawn release leaves its file behind, harmless to
     the PCs (no step lets them in) - the next release's file takes its place."""
     ours = json.load(open(os.path.join(release_dir, 'manifest-v2.json'), encoding='utf-8-sig')).get('sha256')
+    before = {}     # place -> the release its list named before this send ('' = no list)
 
     def check(place_name, channel_dir):
         mf = os.path.join(channel_dir, 'manifest-v2.json')
+        current = ''
         if os.path.exists(mf):
             current = json.load(open(mf, encoding='utf-8-sig')).get('version', '')
             if current and version_key(current) >= version_key(version) and not (action in ('to_everyone', 'to_beta')
                                                                                   and current == version):
                 raise Refused(f'{place_name} already gives everyone {current} - {version} is not newer')
+        before[place_name] = current
         rf = os.path.join(channel_dir, ROLLOUT_FILE)
         if os.path.exists(rf):
             other = json.load(open(rf, encoding='utf-8-sig'))
@@ -1173,6 +1230,31 @@ def feed_guard(release_dir, version, action, open_rollout):
                 raise Refused(f'{place_name} already carries {version} in steps with ANOTHER package')
             if action == 'send_in_steps' and other.get('version') != version and other.get('version') == open_rollout:
                 raise Refused(f"{open_rollout} is being sent in steps right now - finish it before sending {version}")
+
+    def named_before():
+        """The release all three places named before this send, when they named one and the same older release: the
+        tidy keeps its waiting copy (a pull back publishes it again). None when unsure - a place had no list, the
+        places differed, or this send repeats one (they named this version already): then the tidy removes nothing."""
+        names = set(before.values())
+        if len(before) != 3 or len(names) != 1:
+            return None
+        named = names.pop()
+        if not isinstance(named, str) or not VERSION_RE.match(named) or version_key(named) >= version_key(version):
+            return None
+        return named
+
+    check.named_before = named_before
+    return check
+
+
+def pull_back_guard(leaving, back):
+    """A pull back (284) changes a place only while its list names the release that leaves - or already the one that
+    comes back (the press repeated after a later place failed). A place that names anything else is left as it is."""
+    def check(place_name, channel_dir):
+        mf = os.path.join(channel_dir, 'manifest-v2.json')
+        current = json.load(open(mf, encoding='utf-8-sig')).get('version', '') if os.path.exists(mf) else ''
+        if current not in (leaving, back):
+            raise Refused(f'{place_name} gives everyone {current or "no release"}, not {leaving} - it was left as it is')
     return check
 
 
@@ -1188,7 +1270,7 @@ def cmd_run():
         return
     rid, version, action, who = req['id'], req['version'], req['action'], req['requested_by']
     what = {'send_in_steps': 'send in steps', 'to_everyone': 'give to everyone',
-            'to_beta': 'send to the beta PCs', 'remove': 'remove'}.get(action, action)
+            'to_beta': 'send to the beta PCs', 'remove': 'remove', 'pull_back': 'pull back'}.get(action, action)
     log(f'request {rid}: {who} asked to {what} {version}')
     mail(f'TagPulse release {version}: {who} pressed "{what}"',
          f'{who} pressed "{what}" for TagPulse {version} at {req["requested_at"]}.\n' +
@@ -1212,15 +1294,29 @@ def cmd_run():
                 raise Refused(str(result.get('says') or 'the runner did not say what it removed'))
             says = str(result.get('says', ''))[:1500]
         else:
-            if not cand['check_ok']:
-                raise Refused(f'{version} did not pass the signature check: {cand["check_says"]}')
-            upload, release_sha = parse_staged(cand)
+            # 284: a pull back sends the release given to everyone before this one again (to_candidate); the request's
+            # own version is the one that leaves the lists. Every other press sends its own release.
+            send_cand, send = cand, version
+            if action == 'pull_back':
+                send_cand = req.get('to_candidate') or {}
+                send = str(send_cand.get('version') or '')
+                if (channel_of(version) != 'stable' or cand['state'] != 'everyone' or send != req.get('to_version')
+                        or not VERSION_RE.match(send) or channel_of(send) != 'stable'
+                        or version_key(send) >= version_key(version) or send_cand.get('state') != 'everyone'):
+                    raise Refused(f'{version} cannot be pulled back to {send or "no release"} - the request does not fit '
+                                  f'the releases as they are now')
+            if not send_cand['check_ok']:
+                raise Refused(f'{send} did not pass the signature check: {send_cand["check_says"]}')
+            upload, release_sha = parse_staged(send_cand)
             # The request must fit the release's channel (189 refuses the others before they are queued; checked again
             # here, as a request put straight into the table would not pass through it).
             if (action == 'to_beta') != (channel_of(version) == 'beta'):
                 raise Refused(f'{version} is a {channel_of(version)} release - "{what}" is not for it')
             open_rollout = db("SELECT coalesce((SELECT version FROM public.release_rollouts "
                               "WHERE channel = 'stable' AND finished_at IS NULL LIMIT 1), '');")
+            if action == 'pull_back' and open_rollout:
+                raise Refused(f'{open_rollout} is being sent in steps - withdraw it (or give it to everyone) before a '
+                              f'pull back')
             result = runner.order(action, version, upload, release_sha, open_rollout)
             places = result.get('places') if isinstance(result.get('places'), dict) else {}
             if not places:
@@ -1230,7 +1326,7 @@ def cmd_run():
                 state, said = str(p.get('state', 'not started')), str(p.get('says', 'the runner did not say'))[:1500]
                 if state == 'ok':
                     try:
-                        said = f'{said}; {read_back_here(keys, cand, version, action, name)}'
+                        said = f'{said}; {read_back_here(keys, send_cand, send, action, name)}'
                     except Refused as e:
                         state, said = 'failed', f'{said}; {e}'
                 elif state not in ('failed', 'not started'):
@@ -1239,6 +1335,8 @@ def cmd_run():
                 db(f'SELECT private.release_job_place({rid}, {sql_text(name)}, {sql_text(state)}, {sql_text(said)});')
                 results.append(f'{name}: {"OK" if state == "ok" else state.upper()} - {said}')
             says = ('all three places confirmed' if ok else 'not every place confirmed') + ' - ' + '; '.join(results)
+            if ok and result.get('tidy'):
+                says += f' - waiting area: {str(result["tidy"])[:500]}'
     except Refused as e:
         ok, says = False, str(e)
     db(f'SELECT private.release_job_finish({rid}, {"true" if ok else "false"}, {sql_text(says)});')
