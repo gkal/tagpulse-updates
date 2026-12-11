@@ -1,4 +1,6 @@
 ﻿# TagPulse Versions
+Fri 11-12-2026 08:51 - v0.7.45b (stable) fixes on crashes
+
 Mon 07-12-2026 12:54 - v0.7.44b (stable) new quantum computer improvment and connection to the tagio
 
 Mon 07-12-2026 12:41 - v0.7.43b (stable) new quantum computer improvment and connection to the tagio
@@ -1723,6 +1725,7 @@ Sat 27/09/2025 16:34 - v0.1.1 (stable) UI Improvements and bug fixes
 
 
 Sat 27/09/2025 16:31 - v0.1.1 (stable) UI Improvements and bug fixes
+
 
 
 
