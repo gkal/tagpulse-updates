@@ -1,4 +1,6 @@
 ﻿# TagPulse Versions
+Mon 14-12-2026 17:46 - v0.7.47b (stable) fixes on crashes continue
+
 Sun 13-12-2026 07:10 - v0.7.46b (stable) fixes on crashes
 
 Fri 11-12-2026 08:51 - v0.7.45b (stable) fixes on crashes
@@ -1727,6 +1729,7 @@ Sat 27/09/2025 16:34 - v0.1.1 (stable) UI Improvements and bug fixes
 
 
 Sat 27/09/2025 16:31 - v0.1.1 (stable) UI Improvements and bug fixes
+
 
 
 
