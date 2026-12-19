@@ -34,7 +34,12 @@ starts the runner with a repository_dispatch and reads the runner's answers):
 In the runner (a GitHub Actions run; its own token pushes to GitHub, the Codeberg and R2 keys are the feed repository's
 secrets - all given as RP_KEY_* variables):
   runner                    one order (RP_ORDER ...): fetch the release from the waiting area, check it, and for a send
-                            put it on GitHub, Codeberg and R2 and read each back; answers on RESULTS_BRANCH (Answers).
+                            put it on GitHub, our download server (R2) and Codeberg (PLACES) and read each back;
+                            answers on RESULTS_BRANCH (Answers). Every place on its own (job 8, 2026-12-19): a place
+                            that breaks down is marked failed and the next one is still sent to - the request is done
+                            only when all three confirm, and the press repeated completes it. Only a place whose guard
+                            says no (NotForThisPlace) leaves the places after it as they are. Codeberg is published
+                            from its file list alone (GitPlace._publish_by_list): no package is downloaded first.
                             A release that went out removes the waiting copies of the older ones of its channel - all
                             but the copy of the release the three places named before it (job 7: a pull back needs it);
                             a remove deletes every waiting file of its version and lists the folder again (empty).
@@ -68,7 +73,11 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-JOB_VERSION = '7 (2026-12-11, pull back; the release before the newest kept waiting; e-mails held)'
+JOB_VERSION = '8 (2026-12-19, every place on its own, Codeberg by its file list; pull back; e-mails held)'
+# The three places, in the order they are sent to and reported (job 8, 2026-12-19). It is the order a PC asks them
+# (Core/service-engine/update_urls.h: GitHub, our download server, Codeberg): the places most PCs read come first,
+# the outside third place last. One list for the runner and for the Hetzner host.
+PLACES = ('github', 'r2', 'codeberg')
 HOME = os.environ.get('RP_HOME', '/root/release-publisher')
 KEYS_FILE = os.environ.get('RP_KEYS', os.path.join(HOME, 'keys.env'))
 PINNED_CA = os.environ.get('RP_PINNED_CA', os.path.join(HOME, 'pinned-roots.pem'))
@@ -125,12 +134,22 @@ class Refused(Exception):
     """A check said no. The message is shown to the owner as it is."""
 
 
+class NotForThisPlace(Refused):
+    """A place's guard said no: what the place holds now does not allow this request (feed_guard, pull_back_guard).
+    It is not a breakdown of the place. The places after it are left as they are (job 8): the request does not fit
+    the places as they stand, and one version must never be given with two different packages. Every other trouble
+    of a place - it cannot be reached, a transfer breaks, it reads back differently - is that place's alone, and the
+    other places are still sent to."""
+
+
 def log(msg):
     print(f'{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} {msg}', flush=True)
 
 
-def run(args, cwd=None, check=True, secret=None, timeout=900):
-    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+def run(args, cwd=None, check=True, secret=None, timeout=900, env=None, text_in=None):
+    """env: variables added to this process's own for the call. text_in: given to the program as its input."""
+    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=text_in,
+                       env=dict(os.environ, **env) if env else None)
     if check and p.returncode != 0:
         text = (p.stderr or p.stdout or '').strip()
         if secret:
@@ -620,12 +639,16 @@ def cmd_runner():
             if not os.path.exists(PINNED_CA) or shutil.which('osslsigncode') is None:
                 raise Refused('the runner has no signature checker')
             guard = pull_back_guard(version, send) if order == 'pull_back' else feed_guard(d, version, order, open_rollout)
-            # One place after the other, and the first that fails stops the rest: pressing the button again repeats
-            # the request, and a place that already holds the release says so and is read back again.
-            ok = True
-            for name in ('github', 'codeberg', 'r2'):
-                if not ok:
-                    result['places'][name] = {'state': 'not started', 'says': 'not started because an earlier place failed'}
+            # Every place on its own (job 8, 2026-12-19; on 2026-12-18 Codeberg could not hand out its own copy and the
+            # release then never reached our download server): a place that breaks down is marked failed and the next
+            # one is still sent to. Only a place whose GUARD says no (NotForThisPlace) leaves the places after it as
+            # they are. Pressing the button again repeats the request: a place that already holds the release says so
+            # and is read back again.
+            ok, said_no = True, ''
+            for name in PLACES:
+                if said_no:
+                    result['places'][name] = {'state': 'not started',
+                                              'says': f'not started because {said_no} said no to this request'}
                     continue
                 place = places[name]
                 try:
@@ -633,9 +656,15 @@ def cmd_runner():
                     result['places'][name] = {'state': 'uploaded', 'says': said}
                     said = f'{said}; {place.read_back()}'
                     result['places'][name] = {'state': 'ok', 'says': said}
-                except (Refused, OSError, subprocess.SubprocessError) as e:
+                except NotForThisPlace as e:
+                    ok, said_no = False, name
+                    result['places'][name] = {'state': 'failed', 'says': str(e)}
+                except Refused as e:
                     ok = False
                     result['places'][name] = {'state': 'failed', 'says': str(e)}
+                except Exception as e:      # whatever broke at one place is that place's alone
+                    ok = False
+                    result['places'][name] = {'state': 'failed', 'says': f'{type(e).__name__}: {e}'}
             result['ok'] = ok
             result['says'] = 'all three places confirmed' if ok else 'not every place confirmed'
             if ok and order == 'pull_back':
@@ -899,7 +928,10 @@ def _read_back_once(keys, cand, version, action, name):
 
 # ------------------------------------------------------------------------------------------------------- the 3 places
 class GitPlace:
-    """GitHub (normal history) or Codeberg (history collapsed to one commit - see prepare_update_feed.ps1)."""
+    """GitHub (normal history, published from a working copy) or Codeberg (history collapsed to one commit - see
+    prepare_update_feed.ps1 - and, job 8, published from its file list alone: _publish_by_list)."""
+    # A copy that holds the place's file list only asks for no file contents - and no step may fetch one unasked.
+    NO_FETCH = {'GIT_NO_LAZY_FETCH': '1'}
 
     def __init__(self, name, remote, branch, collapse, api, api_token, repo, copy_v1_and_notes):
         self.name, self.remote, self.branch, self.collapse = name, remote, branch, collapse
@@ -910,10 +942,12 @@ class GitPlace:
             self.secret = m.group(1)
         self.expected = {}       # path -> git blob sha (or None = must be absent), for the read-back
 
-    def _git(self, args, cwd):
-        return run(['git'] + args, cwd=cwd, secret=self.secret)
+    def _git(self, args, cwd, env=None, text_in=None):
+        return run(['git'] + args, cwd=cwd, secret=self.secret, env=env, text_in=text_in)
 
     def publish(self, release_dir, version, action, previous_feed_version_check):
+        if self.collapse:
+            return self._publish_by_list(release_dir, version, action, previous_feed_version_check)
         channel = channel_of(version)
         with tempfile.TemporaryDirectory(prefix=f'rp-{self.name}-') as tmp:
             run(['git', 'clone', '-q', '--depth', '1', '--branch', self.branch, self.remote, tmp], secret=self.secret)
@@ -947,19 +981,9 @@ class GitPlace:
                 said = f'{self.name} already holds it'
             else:
                 commit = ['-c', 'user.email=ci@tagpulse.local', '-c', 'user.name=TagPulse CI', 'commit', '-q', '-m', msg]
-                if self.collapse:
-                    # As prepare_update_feed.ps1: Codeberg's history is collapsed to ONE commit on every publish (a
-                    # deleted package's bytes would otherwise stay in the repository forever).
-                    self._git(['checkout', '-q', '--orphan', '__publish'], tmp)
-                    self._git(['add', '-A'], tmp)
-                    self._git(commit, tmp)
-                    self._git(['branch', '-D', self.branch], tmp)
-                    self._git(['branch', '-m', self.branch], tmp)
-                    self._git(['push', '-q', '--force', 'origin', self.branch], tmp)
-                else:
-                    self._git(['add', '-A'], tmp)
-                    self._git(commit, tmp)
-                    self._git(['push', '-q', 'origin', self.branch], tmp)
+                self._git(['add', '-A'], tmp)
+                self._git(commit, tmp)
+                self._git(['push', '-q', 'origin', self.branch], tmp)
                 said = f'{self.name}: {msg} pushed'
             # What this place must hold now: every file of the channel exactly as committed (git blob), and the
             # rollout file gone once the release went to everyone (or a pull back put the one before back).
@@ -970,6 +994,96 @@ class GitPlace:
             if action in WHOLE_LISTS:
                 self.expected[f'{channel}/{ROLLOUT_FILE}'] = None
             return said
+
+    def _publish_by_list(self, release_dir, version, action, previous_feed_version_check):
+        """The publish for a place whose history is collapsed to one commit (Codeberg), made from the place's FILE LIST
+        alone (job 8, 2026-12-19). Until then the whole branch was copied first - the packages of both channels, 100 MB -
+        only to add one package, and on 2026-12-18 Codeberg could not hand that copy out ("aborting due to possible
+        repository corruption on the remote side"): the release reached neither Codeberg nor our download server.
+        Here the place is asked for its file list and for the two small files the guard reads. The new commit is put
+        together from the list: a file that stays is named by its fingerprint and never downloaded, only the new files
+        travel. The outcome is the same single commit as before (Docs/60-Updates/
+        PUBLISH_PLACES_CODEBERG_FAILURE_2026-12-18.md). A place that does not know such a copy gives a whole one."""
+        channel = channel_of(version)
+        zip_name = f'tagpulse-{version}.zip'
+        with tempfile.TemporaryDirectory(prefix=f'rp-{self.name}-') as tmp, \
+                tempfile.TemporaryDirectory(prefix=f'rp-{self.name}-now-') as now:
+            run(['git', 'clone', '-q', '--depth', '1', '--filter=blob:none', '--no-checkout', '--branch', self.branch,
+                 self.remote, tmp], secret=self.secret)
+            listed = {}         # path -> (mode, kind, fingerprint): every file of the branch as the place holds it
+            for entry in self._git(['ls-tree', '-r', '-z', 'HEAD'], tmp, self.NO_FETCH).stdout.split('\0'):
+                if entry:
+                    meta, path = entry.split('\t', 1)
+                    listed[path] = tuple(meta.split())
+            # What the guard reads of the place - its list and its file of a release in steps - each fetched alone.
+            for f in ('manifest-v2.json', ROLLOUT_FILE):
+                if f'{channel}/{f}' in listed:
+                    self._file_to(tmp, listed[f'{channel}/{f}'][2], os.path.join(now, f))
+            previous_feed_version_check(self.name, now)
+            put = {}            # path -> the release's file that goes there
+            if action == 'send_in_steps':
+                put[f'{channel}/packages-v2/{zip_name}'] = os.path.join(release_dir, 'packages-v2', zip_name)
+                put[f'{channel}/{ROLLOUT_FILE}'] = os.path.join(release_dir, 'manifest-v2.json')
+                msg = f'release in steps v{version}'
+            else:
+                for f in (TOP_FILES if self.copy_v1_and_notes else [f for f in TOP_FILES if f != 'updater_versions.md']):
+                    put[f'{channel}/{f}'] = os.path.join(release_dir, f)
+                gone = [p for p in listed if p.startswith(f'{channel}/packages-v2/')]
+                put[f'{channel}/packages-v2/{zip_name}'] = os.path.join(release_dir, 'packages-v2', zip_name)
+                if self.copy_v1_and_notes:
+                    gone += [p for p in listed if p.startswith(f'{channel}/packages/')]
+                    for f in os.listdir(os.path.join(release_dir, 'packages')):
+                        put[f'{channel}/packages/{f}'] = os.path.join(release_dir, 'packages', f)
+                if action in WHOLE_LISTS:
+                    gone.append(f'{channel}/{ROLLOUT_FILE}')
+                for path in gone:
+                    listed.pop(path, None)
+                msg = f'release v{version}'
+            for path, src in put.items():
+                # The file's bytes as they are (no line-end rewriting): its fingerprint is the one the release's list
+                # carries, the one both read-backs compare.
+                sha = self._git(['hash-object', '-w', '--no-filters', '--', src], tmp, self.NO_FETCH).stdout.strip()
+                listed[path] = ('100644', 'blob', sha)
+            self._git(['read-tree', '--empty'], tmp, self.NO_FETCH)
+            self._git(['update-index', '-z', '--index-info'], tmp, self.NO_FETCH,
+                      ''.join(f'{mode} {kind} {sha}\t{path}\0' for path, (mode, kind, sha) in sorted(listed.items())))
+            # --missing-ok: the files that stay are at the place, not in this copy.
+            tree = self._git(['write-tree', '--missing-ok'], tmp, self.NO_FETCH).stdout.strip()
+            if tree == self._git(['rev-parse', 'HEAD^{tree}'], tmp, self.NO_FETCH).stdout.strip():
+                tip, said = 'HEAD', f'{self.name} already holds it'
+            else:
+                # Two pushes, and neither needs a file this copy does not hold (the first try, one push of a commit
+                # with no parent, did: git wanted the place's old lists to compare the new ones with - "could not fetch
+                # ... from promisor remote" - or, sent whole, every file of the branch).
+                # 1. The new files, on a commit that follows the place's own: git then leaves out everything that
+                #    commit holds, and --no-thin sends the new files whole, compared with nothing.
+                # 2. The same files again as ONE commit with no parent - what Codeberg keeps, so that a deleted
+                #    package's bytes do not stay in its history. The place holds every file by now: only the commit
+                #    itself travels. Should this push fail, the place still serves the release; the next publish
+                #    collapses the history again.
+                who = ['-c', 'user.email=ci@tagpulse.local', '-c', 'user.name=TagPulse CI']
+                step = self._git(who + ['commit-tree', tree, '-p', 'HEAD', '-m', msg], tmp, self.NO_FETCH).stdout.strip()
+                self._git(['push', '-q', '--no-thin', 'origin', f'{step}:refs/heads/{self.branch}'], tmp, self.NO_FETCH)
+                tip = self._git(who + ['commit-tree', tree, '-m', msg], tmp, self.NO_FETCH).stdout.strip()
+                self._git(['push', '-q', '--force', 'origin', f'{tip}:refs/heads/{self.branch}'], tmp, self.NO_FETCH)
+                said = f'{self.name}: {msg} pushed'
+            self.expected = {}
+            for line in self._git(['ls-tree', '-r', tip, '--', channel], tmp, self.NO_FETCH).stdout.splitlines():
+                meta, rel = line.split('\t', 1)
+                self.expected[rel] = meta.split()[2]
+            if action in WHOLE_LISTS:
+                self.expected[f'{channel}/{ROLLOUT_FILE}'] = None
+            return said
+
+    def _file_to(self, cwd, sha, path):
+        """One small file of the place, asked for by its fingerprint and written as it is."""
+        with open(path, 'wb') as f:
+            p = subprocess.run(['git', 'cat-file', 'blob', sha], cwd=cwd, stdout=f, stderr=subprocess.PIPE, timeout=900)
+        if p.returncode != 0:
+            text = p.stderr.decode('utf-8', 'replace').strip()
+            if self.secret:
+                text = text.replace(self.secret, '<key>')
+            raise Refused(f'git failed: {text[-400:]}')
 
     def read_back(self):
         """Every expected file, as the place serves it now: the same git blob (or absent). One file list of the branch
@@ -1221,15 +1335,15 @@ def feed_guard(release_dir, version, action, open_rollout):
             current = json.load(open(mf, encoding='utf-8-sig')).get('version', '')
             if current and version_key(current) >= version_key(version) and not (action in ('to_everyone', 'to_beta')
                                                                                   and current == version):
-                raise Refused(f'{place_name} already gives everyone {current} - {version} is not newer')
+                raise NotForThisPlace(f'{place_name} already gives everyone {current} - {version} is not newer')
         before[place_name] = current
         rf = os.path.join(channel_dir, ROLLOUT_FILE)
         if os.path.exists(rf):
             other = json.load(open(rf, encoding='utf-8-sig'))
             if other.get('version') == version and other.get('sha256') != ours:
-                raise Refused(f'{place_name} already carries {version} in steps with ANOTHER package')
+                raise NotForThisPlace(f'{place_name} already carries {version} in steps with ANOTHER package')
             if action == 'send_in_steps' and other.get('version') != version and other.get('version') == open_rollout:
-                raise Refused(f"{open_rollout} is being sent in steps right now - finish it before sending {version}")
+                raise NotForThisPlace(f"{open_rollout} is being sent in steps right now - finish it before sending {version}")
 
     def named_before():
         """The release all three places named before this send, when they named one and the same older release: the
@@ -1254,7 +1368,7 @@ def pull_back_guard(leaving, back):
         mf = os.path.join(channel_dir, 'manifest-v2.json')
         current = json.load(open(mf, encoding='utf-8-sig')).get('version', '') if os.path.exists(mf) else ''
         if current not in (leaving, back):
-            raise Refused(f'{place_name} gives everyone {current or "no release"}, not {leaving} - it was left as it is')
+            raise NotForThisPlace(f'{place_name} gives everyone {current or "no release"}, not {leaving} - it was left as it is')
     return check
 
 
@@ -1321,7 +1435,7 @@ def cmd_run():
             places = result.get('places') if isinstance(result.get('places'), dict) else {}
             if not places:
                 raise Refused(str(result.get('says') or 'the runner said nothing per place'))
-            for name in ('github', 'codeberg', 'r2'):
+            for name in PLACES:
                 p = places.get(name) if isinstance(places.get(name), dict) else {}
                 state, said = str(p.get('state', 'not started')), str(p.get('says', 'the runner did not say'))[:1500]
                 if state == 'ok':
