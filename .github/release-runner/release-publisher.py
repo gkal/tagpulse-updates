@@ -40,6 +40,9 @@ secrets - all given as RP_KEY_* variables):
                             only when all three confirm, and the press repeated completes it. Only a place whose guard
                             says no (NotForThisPlace) leaves the places after it as they are. Codeberg is published
                             from its file list alone (GitPlace._publish_by_list): no package is downloaded first.
+                            Job 9 (the same day): the two Codeberg pushes compare no file with another
+                            (pack.window=0) - over https git sends every push "thin", compared with the place's old
+                            files, which a copy of the file list alone does not hold.
                             A release that went out removes the waiting copies of the older ones of its channel - all
                             but the copy of the release the three places named before it (job 7: a pull back needs it);
                             a remove deletes every waiting file of its version and lists the folder again (empty).
@@ -73,7 +76,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-JOB_VERSION = '8 (2026-12-19, every place on its own, Codeberg by its file list; pull back; e-mails held)'
+JOB_VERSION = '9 (2026-12-19, every place on its own, Codeberg by its file list, sent uncompared; pull back; e-mails held)'
 # The three places, in the order they are sent to and reported (job 8, 2026-12-19). It is the order a PC asks them
 # (Core/service-engine/update_urls.h: GitHub, our download server, Codeberg): the places most PCs read come first,
 # the outside third place last. One list for the runner and for the Hetzner host.
@@ -1052,20 +1055,27 @@ class GitPlace:
             if tree == self._git(['rev-parse', 'HEAD^{tree}'], tmp, self.NO_FETCH).stdout.strip():
                 tip, said = 'HEAD', f'{self.name} already holds it'
             else:
-                # Two pushes, and neither needs a file this copy does not hold (the first try, one push of a commit
+                # Two pushes, and neither may need a file this copy does not hold (the first try, one push of a commit
                 # with no parent, did: git wanted the place's old lists to compare the new ones with - "could not fetch
                 # ... from promisor remote" - or, sent whole, every file of the branch).
-                # 1. The new files, on a commit that follows the place's own: git then leaves out everything that
-                #    commit holds, and --no-thin sends the new files whole, compared with nothing.
+                # 1. The new files, on a commit that follows the place's own: git leaves out everything that commit
+                #    holds.
                 # 2. The same files again as ONE commit with no parent - what Codeberg keeps, so that a deleted
                 #    package's bytes do not stay in its history. The place holds every file by now: only the commit
                 #    itself travels. Should this push fail, the place still serves the release; the next publish
                 #    collapses the history again.
+                # Both with pack.window=0 (job 9): git compares no file with another. Over https - the real places -
+                # git sends every push "thin", each new file compared with the old file at the same place, and this
+                # copy does not hold the old files: --no-thin is not handed on to git's https helper (the owner's first
+                # press of job 8, 2026-12-19 12:33: "could not fetch ... from promisor remote"; the test then reached
+                # its places as local folders, where --no-thin works). With no comparing git reads only the new files,
+                # over any connection; they are one zip and a few small files, so nothing is lost by it.
                 who = ['-c', 'user.email=ci@tagpulse.local', '-c', 'user.name=TagPulse CI']
+                push = ['-c', 'pack.window=0', 'push', '-q']
                 step = self._git(who + ['commit-tree', tree, '-p', 'HEAD', '-m', msg], tmp, self.NO_FETCH).stdout.strip()
-                self._git(['push', '-q', '--no-thin', 'origin', f'{step}:refs/heads/{self.branch}'], tmp, self.NO_FETCH)
+                self._git(push + ['origin', f'{step}:refs/heads/{self.branch}'], tmp, self.NO_FETCH)
                 tip = self._git(who + ['commit-tree', tree, '-m', msg], tmp, self.NO_FETCH).stdout.strip()
-                self._git(['push', '-q', '--force', 'origin', f'{tip}:refs/heads/{self.branch}'], tmp, self.NO_FETCH)
+                self._git(push + ['--force', 'origin', f'{tip}:refs/heads/{self.branch}'], tmp, self.NO_FETCH)
                 said = f'{self.name}: {msg} pushed'
             self.expected = {}
             for line in self._git(['ls-tree', '-r', tip, '--', channel], tmp, self.NO_FETCH).stdout.splitlines():
