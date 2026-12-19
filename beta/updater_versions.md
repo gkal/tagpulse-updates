@@ -1,4 +1,6 @@
 ﻿# TagPulse Versions
+Sat 19-12-2026 11:12 - v0.7.50b (stable) server machines fixes
+
 Fri 18-12-2026 20:17 - v0.7.49b (stable) ports on a machines are all locked fix
 
 Tue 15-12-2026 07:41 - v0.7.48 (stable) general fixes
@@ -1733,6 +1735,7 @@ Sat 27/09/2025 16:34 - v0.1.1 (stable) UI Improvements and bug fixes
 
 
 Sat 27/09/2025 16:31 - v0.1.1 (stable) UI Improvements and bug fixes
+
 
 
 
