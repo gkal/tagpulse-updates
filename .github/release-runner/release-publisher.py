@@ -49,6 +49,13 @@ secrets - all given as RP_KEY_* variables):
                             A pull back names the version that leaves (RP_VERSION) and the waiting copy of the release
                             that comes back by its upload (release.yml carries one version): the runner finds its
                             folder, checks it as for a send, and changes a place only while it names one of the two.
+                            While it works it tells how far it is (job 10, 2026-12-25, class Progress).
+
+How far a request is (job 10, 2026-12-25, migration 307; the owner after a send: "i dont see anything for a lot of time ...
+can we display something so we know it is working and it is not stack?"): the runner tells each step as it begins and ends,
+the Hetzner host hands it to the dashboard with a sign of life at every look (every POLL_S seconds). None of it can stop,
+slow or change a release: what cannot be told is left out. A request the host's job left behind (the server restarted in
+the middle) is marked failed at its next run - before, it stood "running" for ever and every further press was refused.
   make-pinned-ca            write the CA file of the pinned roots (the 5 key pins of package_signature.cpp) from the
                             system bundle; the signature check accepts a chain only if it ends at one of them.
 
@@ -61,6 +68,7 @@ import base64
 import datetime
 import fcntl
 import hashlib
+import http.client
 import hmac
 import json
 import os
@@ -70,17 +78,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
-JOB_VERSION = '9 (2026-12-19, every place on its own, Codeberg by its file list, sent uncompared; pull back; e-mails held)'
+JOB_VERSION = '10 (2026-12-25, tells how far it is; every place on its own, Codeberg by its file list, sent uncompared; pull back; e-mails held)'
 # The three places, in the order they are sent to and reported (job 8, 2026-12-19). It is the order a PC asks them
 # (Core/service-engine/update_urls.h: GitHub, our download server, Codeberg): the places most PCs read come first,
 # the outside third place last. One list for the runner and for the Hetzner host.
 PLACES = ('github', 'r2', 'codeberg')
+# The steps of a request the dashboard shows (utils/releaseProgress.ts names them): the host's own are 'runner' (our runner
+# at GitHub gets ready) and 'readback' (this host looks at the places itself), the others are told by the runner.
+RUNNER_STEPS = ('fetch', 'check') + PLACES + ('tidy', 'remove')
+STEP_STATES = ('sending', 'reading', 'ok', 'failed', 'not started')
+TOLD_LIMIT_S, TOLD_MISSES = 8, 2        # one report's connection may wait this long; after this many that failed no more is tried
 HOME = os.environ.get('RP_HOME', '/root/release-publisher')
 KEYS_FILE = os.environ.get('RP_KEYS', os.path.join(HOME, 'keys.env'))
 PINNED_CA = os.environ.get('RP_PINNED_CA', os.path.join(HOME, 'pinned-roots.pem'))
@@ -128,6 +142,7 @@ ROOT_KEY_PINS = {
 }
 SYSTEM_CA = '/etc/ssl/certs/ca-certificates.crt'
 VERSION_RE = re.compile(r'^[0-9]+\.[0-9]+\.[0-9]+b?$')
+TIME_RE = re.compile(r'^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?\+00:00$')     # now_text's own shape
 # What a release copy holds (written by pre_release.bat), relative to its folder. packages/ = the per-component
 # tree; the setup installer is NOT part of it - it is published with `updater --setup` as before.
 TOP_FILES = ('manifest.pb', 'manifest.textproto', 'manifest-v2.json', 'updater_versions.md')
@@ -135,6 +150,10 @@ TOP_FILES = ('manifest.pb', 'manifest.textproto', 'manifest-v2.json', 'updater_v
 
 class Refused(Exception):
     """A check said no. The message is shown to the owner as it is."""
+
+
+class NoAnswer(Refused):
+    """GitHub could not be reached, or its answer broke off on the way: nothing is known, the next look may get it."""
 
 
 class NotForThisPlace(Refused):
@@ -159,6 +178,10 @@ def run(args, cwd=None, check=True, secret=None, timeout=900, env=None, text_in=
             text = text.replace(secret, '<key>')
         raise Refused(f'{os.path.basename(args[0])} failed: {text[-400:]}')
     return p
+
+
+def now_text():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds')
 
 
 def sha256_file(path):
@@ -221,9 +244,9 @@ def sql_text(value):
     return f'${tag}${value}${tag}$'
 
 
-def db(sql):
+def db(sql, timeout=120):
     p = subprocess.run(['docker', 'exec', '-i', DB_CONTAINER, 'psql', '-U', DB_USER, '-d', 'postgres', '-X', '-q', '-t',
-                        '-A', '-v', 'ON_ERROR_STOP=1'], input=sql, capture_output=True, text=True, timeout=120)
+                        '-A', '-v', 'ON_ERROR_STOP=1'], input=sql, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         raise Refused(f'database: {(p.stderr or p.stdout).strip()[-300:]}')
     return p.stdout.strip()
@@ -578,6 +601,56 @@ def scrubbed(result, keys):
     return json.loads(text)
 
 
+class Progress:
+    """How far this run is, put for the Hetzner host as results/<nonce>.progress - one file, replaced. It never holds up a
+    release: a thread of its own writes it, only the latest state is written, and after TOLD_MISSES failures no more is
+    tried. GitHub takes the writes to one branch only one after another, so close() - the work is over, the answer is not
+    given yet - waits for the one on its way, at most its own limit."""
+
+    def __init__(self, answers, nonce):
+        self.steps = {}
+        self._answers, self._nonce = answers, nonce
+        self._lock, self._news, self._over = threading.Lock(), threading.Event(), False
+        self._writer = threading.Thread(target=self._write, daemon=True)
+        self._writer.start()
+
+    def begin(self, step, state=None):
+        self._set(step, state, False)
+
+    def end(self, step, state=None):
+        self._set(step, state, True)
+
+    def _set(self, step, state, over):
+        with self._lock:
+            s = self.steps.setdefault(step, {'from': now_text()})
+            if over:
+                s['to'] = now_text()
+            if state is not None:
+                s['state'] = state
+        self._news.set()
+
+    def _write(self):
+        sha, missed = None, 0
+        while missed < TOLD_MISSES:
+            self._news.wait()
+            self._news.clear()
+            with self._lock:
+                if self._over:
+                    return
+                told = {'nonce': self._nonce, 'steps': {k: dict(v) for k, v in self.steps.items()}}
+            try:
+                sha = self._answers.put_latest(f'{self._nonce}.progress', told, sha)
+            except Exception as e:      # whatever it is: a report that is lost is a line the window does not show
+                missed += 1
+                log(f'how far it is could not be told: {e}')
+
+    def close(self):
+        with self._lock:
+            self._over = True
+        self._news.set()
+        self._writer.join(2 * TOLD_LIMIT_S + 2)     # to connect, and to be answered
+
+
 def cmd_runner():
     """One order, in the GitHub Actions run (release.yml). Answers the Hetzner host on RESULTS_BRANCH: <nonce>.started
     once it begins, <nonce>.json at the end (also written to RESULT_FILE in the run)."""
@@ -586,7 +659,7 @@ def cmd_runner():
     start_by = os.environ.get('RP_START_BY', '')
     result = {'nonce': nonce, 'order': order, 'version': version, 'ok': False, 'check_ok': False, 'says': '',
               'places': {}}
-    keys, answers = {}, None
+    keys, answers, progress = {}, None, None
     try:
         # A remove names the version only (every upload of it goes); every other order names the copy it works on.
         copy_named = (HEX[32].match(upload) and HEX[64].match(release_sha)) if order != 'remove' else upload == release_sha == ''
@@ -603,8 +676,11 @@ def cmd_runner():
         if time.time() > int(start_by):
             raise Refused('GitHub began this run after the Hetzner host had stopped waiting for it - nothing was done')
         answers.put(f'{nonce}.started', {'nonce': nonce, 'order': order, 'version': version})
+        progress = Progress(answers, nonce)
         if order == 'remove':
+            progress.begin('remove')
             gone = WaitingArea(keys).remove_version(version)
+            progress.end('remove', 'ok')
             result['ok'] = True
             result['says'] = f'{gone} file(s) of {version} removed from the waiting area at Cloudflare - none is left'
             return
@@ -613,6 +689,7 @@ def cmd_runner():
             # The release the copy holds: the order's version - for a pull back the release that comes back, found by
             # its upload, a stable release older than the one that leaves.
             send = version
+            progress.begin('fetch')
             if order == 'pull_back':
                 send = area.version_of_upload(upload)
                 if channel_of(send) != 'stable' or version_key(send) >= version_key(version):
@@ -622,10 +699,13 @@ def cmd_runner():
             got, _meta, _manifest = check_copy(d)
             if got != send:
                 raise Refused(f'the waiting copy is {got}, not {send}')
+            progress.end('fetch', 'ok')
+            progress.begin('check')
             try:
                 result['check_ok'], result['says'] = True, check_signature(d, send)
             except Refused as e:
                 result['check_ok'], result['says'] = False, str(e)
+            progress.end('check', 'ok' if result['check_ok'] else 'failed')
             if order == 'check':
                 result['ok'] = True
                 return
@@ -652,11 +732,14 @@ def cmd_runner():
                 if said_no:
                     result['places'][name] = {'state': 'not started',
                                               'says': f'not started because {said_no} said no to this request'}
+                    progress.end(name, 'not started')
                     continue
                 place = places[name]
+                progress.begin(name, 'sending')
                 try:
                     said = place.publish(d, send, order, guard)
                     result['places'][name] = {'state': 'uploaded', 'says': said}
+                    progress.begin(name, 'reading')
                     said = f'{said}; {place.read_back()}'
                     result['places'][name] = {'state': 'ok', 'says': said}
                 except NotForThisPlace as e:
@@ -668,6 +751,7 @@ def cmd_runner():
                 except Exception as e:      # whatever broke at one place is that place's alone
                     ok = False
                     result['places'][name] = {'state': 'failed', 'says': f'{type(e).__name__}: {e}'}
+                progress.end(name, result['places'][name]['state'])
             result['ok'] = ok
             result['says'] = 'all three places confirmed' if ok else 'not every place confirmed'
             if ok and order == 'pull_back':
@@ -676,6 +760,7 @@ def cmd_runner():
             if ok and order in ('to_everyone', 'to_beta'):
                 # Tidying only: the release is out whatever this says, and the next release tries again. Said apart
                 # ('tidy'): the Hetzner host adds it to what the pop-up shows.
+                progress.begin('tidy')
                 keep = guard.named_before()
                 if keep is None:
                     result['tidy'] = ('the waiting copies stay until the next release (the three places did not all '
@@ -687,12 +772,16 @@ def cmd_runner():
                                           f'removed - {keep} kept (a pull back would bring it back)')
                     except Refused as e:
                         result['tidy'] = f'the waiting copies stay until the next release ({e})'
+                progress.end('tidy', 'ok')
                 result['says'] += f'; {result["tidy"]}'
     except Refused as e:
         result['ok'], result['says'] = False, str(e)
     except Exception as e:      # whatever stopped it is reported to the dashboard, never lost
         result['ok'], result['says'] = False, f'{type(e).__name__}: {e}'
     finally:
+        if progress is not None:
+            progress.close()
+            result['steps'] = progress.steps        # whole, also what was not told on the way
         result = scrubbed(result, keys)
         with open(RESULT_FILE, 'w', encoding='utf-8') as f:
             json.dump(result, f)
@@ -713,9 +802,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
-POLL_S = float(os.environ.get('RP_POLL_S', '10'))
+POLL_S = float(os.environ.get('RP_POLL_S', '5'))
 RUNNER_START_S = int(os.environ.get('RP_RUNNER_START_S', '600'))     # a run must begin within this (start_by)
 START_GRACE_S = int(os.environ.get('RP_START_GRACE_S', '120'))       # its first answer may take this much longer
+PUT_PAUSES_S = (1, 2, 4, 8, None)        # the answer is tried this often; None: that was the last try
 READBACK_TRIES, READBACK_PAUSE_S = 3, float(os.environ.get('RP_READBACK_PAUSE_S', '15'))
 
 
@@ -742,7 +832,10 @@ class Answers:
             with NO_REDIRECT.open(req, timeout=timeout) as r:
                 data = r.read()
                 if data and 'json' in (r.headers.get('Content-Type') or ''):
-                    data = json.loads(data)
+                    try:
+                        data = json.loads(data)
+                    except ValueError as e:
+                        raise NoAnswer('GitHub\'s answer broke off on the way') from e
                 return r.status, data
         except urllib.error.HTTPError as e:
             data = e.read()[:2000]
@@ -751,12 +844,15 @@ class Answers:
             except ValueError:
                 pass
             return e.code, data
-        except (urllib.error.URLError, OSError) as e:
-            raise Refused(f'GitHub could not be reached: {getattr(e, "reason", e)}') from e
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            raise NoAnswer(f'GitHub could not be reached: {getattr(e, "reason", e)}') from e
 
-    def get(self, name):
+    def get(self, name, timeout=30):
         """The answer, or None while there is none (yet)."""
-        code, data = self.call('GET', f'/repos/{self.repo}/contents/results/{name}?ref={RESULTS_BRANCH}')
+        try:
+            code, data = self.call('GET', f'/repos/{self.repo}/contents/results/{name}?ref={RESULTS_BRANCH}', timeout=timeout)
+        except NoAnswer:
+            return None         # a passing hiccup of the line (job 10): the run at GitHub goes on, the caller keeps looking
         if code in (401, 403):
             raise Refused(f'GitHub refused the Hetzner host\'s key for {self.repo}: HTTP {code}')
         if code != 200 or not isinstance(data, dict):
@@ -767,11 +863,22 @@ class Answers:
             return None
 
     def put(self, name, obj):
-        """Runner side: one answer (a new file - its name carries the order's nonce)."""
+        """Runner side: one answer (a new file - its name carries the order's nonce). The Hetzner host waits for it, so it is
+        tried again when GitHub is still busy with another write to the branch (409: Progress's last one was cut off here
+        but goes on there) or could not be reached for a moment."""
         path = f'/repos/{self.repo}/contents/results/{name}'
         body = {'message': f'release runner: {name}', 'branch': RESULTS_BRANCH,
                 'content': base64.b64encode(json.dumps(obj).encode('utf-8')).decode()}
-        code, data = self.call('PUT', path, body)
+        for pause in PUT_PAUSES_S:
+            try:
+                code, data = self.call('PUT', path, body)
+            except NoAnswer:
+                if pause is None:
+                    raise
+            else:
+                if code != 409 or pause is None:
+                    break
+            time.sleep(pause)
         if code not in (200, 201) and not self._branch_exists():
             self._make_branch()             # the very first answer (or the branch was deleted)
             code, data = self.call('PUT', path, body)
@@ -781,6 +888,19 @@ class Answers:
                 code, data = self.call('PUT', path, dict(body, sha=d2['sha']))
         if code not in (200, 201):
             raise Refused(f'the answer {name} could not be written at GitHub: HTTP {code} {str(data)[:200]}')
+
+    def put_latest(self, name, obj, sha):
+        """Runner side: a file that is replaced again and again (Progress). sha: what the call before returned, None for the
+        first - GitHub replaces a file only when it is named by the fingerprint it has now. One try with a short limit."""
+        body = {'message': f'release runner: {name}', 'branch': RESULTS_BRANCH,
+                'content': base64.b64encode(json.dumps(obj).encode('utf-8')).decode()}
+        if sha:
+            body['sha'] = sha
+        code, data = self.call('PUT', f'/repos/{self.repo}/contents/results/{name}', body, timeout=TOLD_LIMIT_S)
+        content = data.get('content') if code in (200, 201) and isinstance(data, dict) else None
+        if not isinstance(content, dict) or not content.get('sha'):
+            raise Refused(f'HTTP {code}')
+        return content['sha']
 
     def _branch_exists(self):
         return self.call('GET', f'/repos/{self.repo}/branches/{RESULTS_BRANCH}')[0] == 200
@@ -829,7 +949,9 @@ class Runner:
                   if w.get('path') == RUNNER_WORKFLOW]
         return bool(listed) and listed[0].get('name') == RUNNER_WORKFLOW_NAME and listed[0].get('state') == 'active'
 
-    def order(self, order, version, upload, release_sha, open_rollout, progress=False):
+    def order(self, order, version, upload, release_sha, open_rollout, progress=False, on_look=None):
+        """on_look(began, told): called at every look while the run is not over - whether it began, and the runner's own
+        report of how far it is (None: none yet, or a runner from before job 10)."""
         nonce = secrets.token_hex(16)
         payload = {'order': order, 'version': version, 'upload': upload, 'release_sha': release_sha,
                    'open_rollout': open_rollout, 'nonce': nonce, 'start_by': str(int(time.time()) + RUNNER_START_S)}
@@ -844,6 +966,8 @@ class Runner:
             if result is not None:
                 break
             began = began or self.answers.get(f'{nonce}.started') is not None
+            if on_look is not None:
+                on_look(began, self._told(nonce) if began else None)
             if not began and waited > RUNNER_START_S + START_GRACE_S:
                 raise Refused(f'GitHub took the order but began no run within {RUNNER_START_S // 60} minutes - nothing '
                               f'was done (a run that begins later does nothing)')
@@ -858,6 +982,61 @@ class Runner:
         if result.get('nonce') != nonce or result.get('order') != order or result.get('version') != version:
             raise Refused('the runner answered for another order')
         return result
+
+    def _told(self, nonce):
+        try:
+            return self.answers.get(f'{nonce}.progress', timeout=TOLD_LIMIT_S)
+        except Refused:
+            return None         # the look at the answer itself says so when the key is refused
+
+
+def runner_steps(told):
+    """The steps of a runner's report, as far as they are ones: known names, times and words - nothing else of it is used."""
+    steps, out = told.get('steps') if isinstance(told, dict) else None, {}
+    for name in RUNNER_STEPS:
+        s = steps.get(name) if isinstance(steps, dict) else None
+        if not isinstance(s, dict) or not TIME_RE.match(str(s.get('from'))):
+            continue
+        out[name] = {'from': s['from']}
+        if TIME_RE.match(str(s.get('to'))):
+            out[name]['to'] = s['to']
+        if s.get('state') in STEP_STATES:
+            out[name]['state'] = s['state']
+    return out
+
+
+class Look:
+    """What the dashboard sees of a request while it is carried out (migration 307): a sign of life, and how far it is.
+    Nothing here can stop a release: what cannot be written is left out, and the log says so once."""
+
+    def __init__(self, rid):
+        self.rid, self.steps, self.missed = rid, {}, False
+
+    def begin(self, step):
+        self.steps[step] = {'from': now_text()}
+        self.tell()
+
+    def end(self, step, state='ok'):
+        self.steps[step] = dict(self.steps.get(step, {'from': now_text()}), to=now_text(), state=state)
+        self.tell()
+
+    def runner(self, began, told):
+        """The runner at GitHub: once its first step began it was ready."""
+        steps = runner_steps(told)
+        ready = min((s['from'] for s in steps.values()), default=now_text() if began else None)
+        if ready is not None and 'to' not in self.steps.get('runner', {}):
+            self.steps['runner'] = dict(self.steps.get('runner', {'from': ready}), to=ready, state='ok')
+        self.steps.update(steps)
+        self.tell()
+
+    def tell(self):
+        try:
+            db(f"SET statement_timeout = '4s'; "
+               f'SELECT private.release_job_alive({self.rid}, {sql_text(json.dumps(self.steps))}::jsonb);', timeout=TOLD_LIMIT_S)
+        except Exception as e:
+            if not self.missed:
+                log(f'request {self.rid}: how far it is could not be written: {e}')
+            self.missed = True
 
 
 def read_back_here(keys, cand, version, action, name):
@@ -1389,6 +1568,14 @@ def cmd_run():
     # The places and the checker live in the runner now: one answer for all four (the pop-up's "ready" line).
     ready = {'github': up, 'codeberg': up, 'r2': up, 'checker': up}
     db(f'SELECT private.release_job_heartbeat({sql_text(JOB_VERSION)}, {sql_text(json.dumps(ready))}::jsonb);')
+    # This job holds the lock (main), so a request that still stands as "running" is nobody's: the run that carried it out is
+    # gone. Without migration 307 there is no such clearing - and that must not keep the job from its work.
+    try:
+        lost = db('SELECT private.release_job_lost();')
+        if lost not in ('', '0'):
+            log(f'{lost} request(s) left behind by a run that was interrupted: marked failed')
+    except Refused as e:
+        log(f'requests left behind could not be looked for: {e}')
     req = db_json('SELECT private.release_job_take();')
     if not req:
         return
@@ -1400,8 +1587,9 @@ def cmd_run():
          f'{who} pressed "{what}" for TagPulse {version} at {req["requested_at"]}.\n' +
          ('Our runner at GitHub is deleting its files in the waiting area now.' if action == 'remove' else
           'Our runner at GitHub is carrying it out now; the dashboard shows the result per place.'))
-    ok, results = True, []
+    ok, results, look = True, [], Look(rid)
     try:
+        look.begin('runner')
         if not up:
             raise Refused('not ready: the runner at GitHub cannot be reached with the host\'s key, or its workflow or '
                           'program is not in the feed repository, or GitHub cannot read the workflow')
@@ -1413,7 +1601,8 @@ def cmd_run():
             # old route (install.sh v4).
             if cand['state'] != 'waiting':
                 raise Refused(f'{version} was sent ({cand["state"]}) - only a release that was never sent can be removed')
-            result = runner.order('remove', version, '', '', '')
+            result = runner.order('remove', version, '', '', '', on_look=look.runner)
+            look.runner(True, result)
             if not result.get('ok'):
                 raise Refused(str(result.get('says') or 'the runner did not say what it removed'))
             says = str(result.get('says', ''))[:1500]
@@ -1441,10 +1630,12 @@ def cmd_run():
             if action == 'pull_back' and open_rollout:
                 raise Refused(f'{open_rollout} is being sent in steps - withdraw it (or give it to everyone) before a '
                               f'pull back')
-            result = runner.order(action, version, upload, release_sha, open_rollout)
+            result = runner.order(action, version, upload, release_sha, open_rollout, on_look=look.runner)
+            look.runner(True, result)
             places = result.get('places') if isinstance(result.get('places'), dict) else {}
             if not places:
                 raise Refused(str(result.get('says') or 'the runner said nothing per place'))
+            look.begin('readback')
             for name in PLACES:
                 p = places.get(name) if isinstance(places.get(name), dict) else {}
                 state, said = str(p.get('state', 'not started')), str(p.get('says', 'the runner did not say'))[:1500]
@@ -1458,6 +1649,8 @@ def cmd_run():
                 ok = ok and state == 'ok'
                 db(f'SELECT private.release_job_place({rid}, {sql_text(name)}, {sql_text(state)}, {sql_text(said)});')
                 results.append(f'{name}: {"OK" if state == "ok" else state.upper()} - {said}')
+                look.tell()
+            look.end('readback', 'ok' if ok else 'failed')
             says = ('all three places confirmed' if ok else 'not every place confirmed') + ' - ' + '; '.join(results)
             if ok and result.get('tidy'):
                 says += f' - waiting area: {str(result["tidy"])[:500]}'
