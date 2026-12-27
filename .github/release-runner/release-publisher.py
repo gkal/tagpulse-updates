@@ -31,6 +31,9 @@ starts the runner with a repository_dispatch and reads the runner's answers):
                             lists of GitHub and Codeberg, the size-free HEAD of our download server) - no file.
                               remove        - a release that was never sent (191): the runner deletes every file of
                                               the version in the waiting area; then it is off the pop-up's list.
+                            A send is done when GitHub and our download server confirmed (migration 315, the server's one
+                            rule: private.release_is_out). When no press waits and Codeberg alone still lacks a release,
+                            the spare copy is finished here by itself (finish_spare, job 11).
 In the runner (a GitHub Actions run; its own token pushes to GitHub, the Codeberg and R2 keys are the feed repository's
 secrets - all given as RP_KEY_* variables):
   runner                    one order (RP_ORDER ...): fetch the release from the waiting area, check it, and for a send
@@ -56,6 +59,16 @@ can we display something so we know it is working and it is not stack?"): the ru
 the Hetzner host hands it to the dashboard with a sign of life at every look (every POLL_S seconds). None of it can stop,
 slow or change a release: what cannot be told is left out. A request the host's job left behind (the server restarted in
 the middle) is marked failed at its next run - before, it stood "running" for ever and every further press was refused.
+
+The spare copy (job 11, 2026-12-27, migration 315; the owner over a send that had failed at Codeberg alone: "it propose to
+resend it", "we NEED TO KNOW THAT CODEBERG failed"): a PC asks GitHub, then our download server, and Codeberg only when neither
+answers, so such a release is out. This job looks at Codeberg again until it answers steadily, gives the runner the same order
+once more - a place that holds the release says so - and writes Codeberg's line alone. The server says which send is owed: never
+an older one, a withdrawn or a stopped release.
+
+Signed in from the first request (job 12, the same day; both homes): git shows its key only when a place asks for it, and a public
+place asks nobody who only reads - so Codeberg was read as a stranger. It serves strangers apart, and that line was what failed
+on 2026-12-27: from our server 0 of 4 reads answered as a stranger, 4 of 4 signed in, in 0.3 seconds.
   make-pinned-ca            write the CA file of the pinned roots (the 5 key pins of package_signature.cpp) from the
                             system bundle; the signature check accepts a chain only if it ends at one of them.
 
@@ -85,11 +98,16 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-JOB_VERSION = '10 (2026-12-25, tells how far it is; every place on its own, Codeberg by its file list, sent uncompared; pull back; e-mails held)'
+JOB_VERSION = '12 (2026-12-27, reads Codeberg signed in; finishes the spare copy there by itself; tells how far it is; every place on its own; pull back; e-mails held)'
 # The three places, in the order they are sent to and reported (job 8, 2026-12-19). It is the order a PC asks them
 # (Core/service-engine/update_urls.h: GitHub, our download server, Codeberg): the places most PCs read come first,
 # the outside third place last. One list for the runner and for the Hetzner host.
 PLACES = ('github', 'r2', 'codeberg')
+# The place no release waits for (migration 315): what is missing there is sent again by itself (finish_spare). It is looked at
+# first: SPARE_ROUNDS times, both of its doors, each answer within SPARE_LIMIT_S.
+SPARE = 'codeberg'
+SPARE_ROUNDS, SPARE_LIMIT_S, SPARE_PAUSE_S = 3, 5, float(os.environ.get('RP_SPARE_PAUSE_S', '5'))
+SPARE_BEAT_S = 60               # while the copy is on its way this job says so often that it is alive
 # The steps of a request the dashboard shows (utils/releaseProgress.ts names them): the host's own are 'runner' (our runner
 # at GitHub gets ready) and 'readback' (this host looks at the places itself), the others are told by the runner.
 RUNNER_STEPS = ('fetch', 'check') + PLACES + ('tidy', 'remove')
@@ -1190,8 +1208,10 @@ class GitPlace:
         zip_name = f'tagpulse-{version}.zip'
         with tempfile.TemporaryDirectory(prefix=f'rp-{self.name}-') as tmp, \
                 tempfile.TemporaryDirectory(prefix=f'rp-{self.name}-now-') as now:
-            run(['git', 'clone', '-q', '--depth', '1', '--filter=blob:none', '--no-checkout', '--branch', self.branch,
-                 self.remote, tmp], secret=self.secret)
+            # proactiveAuth: signed in from the first request (job 12; needs git 2.46, an older one leaves it out). It is written
+            # into this copy's own settings, so whatever it asks the place for later goes signed in too.
+            run(['git', 'clone', '-q', '-c', 'http.proactiveAuth=basic', '--depth', '1', '--filter=blob:none', '--no-checkout',
+                 '--branch', self.branch, self.remote, tmp], secret=self.secret)
             listed = {}         # path -> (mode, kind, fingerprint): every file of the branch as the place holds it
             for entry in self._git(['ls-tree', '-r', '-z', 'HEAD'], tmp, self.NO_FETCH).stdout.split('\0'):
                 if entry:
@@ -1462,6 +1482,12 @@ class S3Place:
             f', {len(self.public)} as a PC reads them' if self.public else '')
 
 
+def codeberg_remote(keys):
+    """Codeberg's address as git takes it, with our key in it. (CODEBERG_REMOTE: the stand-in of the tests.)"""
+    return keys.get('CODEBERG_REMOTE') or (
+        f'https://gkal:{keys["CODEBERG_TOKEN"]}@codeberg.org/{keys.get("CODEBERG_REPO", "gkal/tagpulse-updates")}.git')
+
+
 def places_from_keys(keys):
     """The three places, from the keys file. A place whose keys are missing is None (the pop-up shows it not ready)."""
     gh = cb = r2 = None
@@ -1472,9 +1498,8 @@ def places_from_keys(keys):
                       keys.get('GITHUB_TOKEN', ''), repo, True)
     if keys.get('CODEBERG_TOKEN') or keys.get('CODEBERG_REMOTE', '').startswith('file://'):
         repo = keys.get('CODEBERG_REPO', 'gkal/tagpulse-updates')
-        remote = keys.get('CODEBERG_REMOTE') or f'https://gkal:{keys["CODEBERG_TOKEN"]}@codeberg.org/{repo}.git'
-        cb = GitPlace('codeberg', remote, keys.get('CODEBERG_BRANCH', 'main'), True, 'https://codeberg.org/api/v1',
-                      keys.get('CODEBERG_TOKEN', ''), repo, False)
+        cb = GitPlace('codeberg', codeberg_remote(keys), keys.get('CODEBERG_BRANCH', 'main'), True,
+                      'https://codeberg.org/api/v1', keys.get('CODEBERG_TOKEN', ''), repo, False)
     if all(keys.get(k) for k in ('R2_ENDPOINT', 'R2_BUCKET', 'R2_FEED_PREFIX', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY')):
         r2 = S3Place(keys['R2_ENDPOINT'], keys['R2_BUCKET'], keys['R2_FEED_PREFIX'], keys['R2_ACCESS_KEY_ID'],
                      keys['R2_SECRET_ACCESS_KEY'], keys.get('R2_REGION', 'auto'), keys.get('R2_PUBLIC_BASE', ''))
@@ -1561,27 +1586,152 @@ def pull_back_guard(leaving, back):
     return check
 
 
+# A press in the words of the log and the e-mails.
+PRESSED = {'send_in_steps': 'send in steps', 'to_everyone': 'give to everyone', 'to_beta': 'send to the beta PCs',
+           'remove': 'remove', 'pull_back': 'pull back'}
+
+
+def what_is_sent(req, again=False):
+    """What a send puts at the places, checked against the releases as they are now: (the release's row, its version, its upload,
+    the fingerprint of its list, the release in steps that is open or ''). again: the spare copy of a send that is done - a
+    release that was pulled back reads so by then."""
+    version, action, cand = req['version'], req['action'], req['candidate']
+    # 284: a pull back sends the release given to everyone before this one again (to_candidate); the request's
+    # own version is the one that leaves the lists. Every other press sends its own release.
+    send_cand, send = cand, version
+    if action == 'pull_back':
+        send_cand = req.get('to_candidate') or {}
+        send = str(send_cand.get('version') or '')
+        if (channel_of(version) != 'stable' or cand['state'] != ('pulled_back' if again else 'everyone')
+                or send != req.get('to_version') or not VERSION_RE.match(send) or channel_of(send) != 'stable'
+                or version_key(send) >= version_key(version) or send_cand.get('state') != 'everyone'):
+            raise Refused(f'{version} cannot be pulled back to {send or "no release"} - the request does not fit '
+                          f'the releases as they are now')
+    if not send_cand['check_ok']:
+        raise Refused(f'{send} did not pass the signature check: {send_cand["check_says"]}')
+    upload, release_sha = parse_staged(send_cand)
+    # The request must fit the release's channel (189 refuses the others before they are queued; checked again
+    # here, as a request put straight into the table would not pass through it).
+    if (action == 'to_beta') != (channel_of(version) == 'beta'):
+        raise Refused(f'{version} is a {channel_of(version)} release - "{PRESSED.get(action, action)}" is not for it')
+    open_rollout = db("SELECT coalesce((SELECT version FROM public.release_rollouts "
+                      "WHERE channel = 'stable' AND finished_at IS NULL LIMIT 1), '');")
+    if action == 'pull_back' and open_rollout:
+        raise Refused(f'{open_rollout} is being sent in steps - withdraw it (or give it to everyone) before a '
+                      f'pull back')
+    return send_cand, send, upload, release_sha, open_rollout
+
+
+def spare_trouble(keys):
+    """'' when Codeberg answers steadily, else what it did instead, in plain words. Only its two doors are asked - the one git
+    reads through and the one it writes through, signed in as the send itself is (job 12) - and nothing is sent. More than once:
+    on 2026-12-27 one answer came in 0.2 s and the next one not at all, for hours."""
+    if not (keys.get('CODEBERG_TOKEN') or keys.get('CODEBERG_REMOTE')):
+        return 'our server has no key for it'
+    at = urllib.parse.urlsplit(codeberg_remote(keys))
+    door = f'{at.scheme}://{at.netloc.rpartition("@")[2]}{at.path}'
+    key = base64.b64encode(f'{at.username}:{at.password}'.encode()).decode()
+    for look in range(SPARE_ROUNDS):
+        if look:
+            time.sleep(SPARE_PAUSE_S)
+        for service in ('git-upload-pack', 'git-receive-pack'):
+            started = time.monotonic()
+            req = urllib.request.Request(f'{door}/info/refs?service={service}', headers={'User-Agent': 'tagpulse-release-publisher'})
+            req.add_unredirected_header('Authorization', f'Basic {key}')        # for this place alone, wherever it sends us
+            try:
+                with urllib.request.urlopen(req, timeout=SPARE_LIMIT_S) as r:
+                    r.read(1 << 16)
+                    code = r.status
+            except urllib.error.HTTPError as e:
+                code = e.code
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                return f'it did not answer our server ({getattr(e, "reason", None) or e or type(e).__name__})'
+            if code in (401, 403):
+                return f'it does not accept our key (error {code})'
+            if code != 200:
+                return f'it answered our server with error {code}'
+            if time.monotonic() - started > SPARE_LIMIT_S:
+                return f'it answered our server only after more than {SPARE_LIMIT_S} seconds'
+    return ''
+
+
+def heartbeat(ready):
+    db(f'SELECT private.release_job_heartbeat({sql_text(JOB_VERSION)}, {sql_text(json.dumps(ready))}::jsonb);')
+
+
+def finish_spare(keys, runner, ready):
+    """The spare copy at Codeberg of a release that is out (migration 315), while no press waits: the server says which send is
+    owed (release_job_owed), Codeberg is looked at first, and only when it answers steadily the runner gets the same order again:
+    GitHub says that it holds the release, our download server takes the same files once more, Codeberg gets what it lacks. Only
+    Codeberg's line of that send is written; when it is tried next is the server's rule (release_job_spare)."""
+    req = db_json('SELECT private.release_job_owed();')
+    if not req:
+        return
+    rid, version, action = req['id'], req['version'], req['action']
+
+    def says(what, text):
+        db(f'SELECT private.release_job_spare({rid}, {sql_text(what)}, {sql_text(str(text)[:1500])});')
+
+    trouble = spare_trouble(keys)
+    if trouble:
+        says('no answer', trouble)
+        return
+    log(f'request {rid}: the spare copy of {version} at {SPARE} is sent again')
+    says('sending', 'our server is sending it there again')
+    beat = [time.monotonic()]
+
+    def alive(_began, _told):
+        """This job's sign of life: without one the window says after 5 minutes that it does not run."""
+        if time.monotonic() - beat[0] < SPARE_BEAT_S:
+            return
+        beat[0] = time.monotonic()
+        try:
+            heartbeat(ready)
+        except Exception as e:      # never the end of a send
+            log(f'request {rid}: the sign of life could not be written: {e}')
+
+    try:
+        send_cand, send, upload, release_sha, open_rollout = what_is_sent(req, again=True)
+        result = runner.order(action, version, upload, release_sha, open_rollout, on_look=alive)
+        places = result.get('places') if isinstance(result.get('places'), dict) else {}
+        place = places.get(SPARE) if isinstance(places.get(SPARE), dict) else {}
+        said = str(place.get('says') or result.get('says') or 'the runner did not say')
+        state = 'ok' if place.get('state') == 'ok' else 'failed'
+        if state == 'ok':
+            said = f'{said}; {read_back_here(keys, send_cand, send, action, SPARE)}'
+    except Refused as e:
+        state, said = 'failed', str(e)
+    says(state, said)
+    log(f'request {rid}: the spare copy of {version} at {SPARE}: {"DONE" if state == "ok" else "FAILED"} - {said}')
+
+
 def cmd_run():
     keys = read_keys()
     runner = Runner(keys)
     up = runner.ready()
     # The places and the checker live in the runner now: one answer for all four (the pop-up's "ready" line).
     ready = {'github': up, 'codeberg': up, 'r2': up, 'checker': up}
-    db(f'SELECT private.release_job_heartbeat({sql_text(JOB_VERSION)}, {sql_text(json.dumps(ready))}::jsonb);')
+    heartbeat(ready)
     # This job holds the lock (main), so a request that still stands as "running" is nobody's: the run that carried it out is
     # gone. Without migration 307 there is no such clearing - and that must not keep the job from its work.
     try:
         lost = db('SELECT private.release_job_lost();')
         if lost not in ('', '0'):
-            log(f'{lost} request(s) left behind by a run that was interrupted: marked failed')
+            log(f'{lost} request(s) left behind by a run that was interrupted: ended with what is known of them')
     except Refused as e:
         log(f'requests left behind could not be looked for: {e}')
     req = db_json('SELECT private.release_job_take();')
     if not req:
+        # No press waits: the time for a spare copy that Codeberg still lacks. (Without migration 315 there is no such thing, and
+        # that must not keep the job from its work.)
+        if up:
+            try:
+                finish_spare(keys, runner, ready)
+            except Refused as e:
+                log(f'the spare copy could not be looked after: {e}')
         return
     rid, version, action, who = req['id'], req['version'], req['action'], req['requested_by']
-    what = {'send_in_steps': 'send in steps', 'to_everyone': 'give to everyone',
-            'to_beta': 'send to the beta PCs', 'remove': 'remove', 'pull_back': 'pull back'}.get(action, action)
+    what = PRESSED.get(action, action)
     log(f'request {rid}: {who} asked to {what} {version}')
     mail(f'TagPulse release {version}: {who} pressed "{what}"',
          f'{who} pressed "{what}" for TagPulse {version} at {req["requested_at"]}.\n' +
@@ -1607,29 +1757,7 @@ def cmd_run():
                 raise Refused(str(result.get('says') or 'the runner did not say what it removed'))
             says = str(result.get('says', ''))[:1500]
         else:
-            # 284: a pull back sends the release given to everyone before this one again (to_candidate); the request's
-            # own version is the one that leaves the lists. Every other press sends its own release.
-            send_cand, send = cand, version
-            if action == 'pull_back':
-                send_cand = req.get('to_candidate') or {}
-                send = str(send_cand.get('version') or '')
-                if (channel_of(version) != 'stable' or cand['state'] != 'everyone' or send != req.get('to_version')
-                        or not VERSION_RE.match(send) or channel_of(send) != 'stable'
-                        or version_key(send) >= version_key(version) or send_cand.get('state') != 'everyone'):
-                    raise Refused(f'{version} cannot be pulled back to {send or "no release"} - the request does not fit '
-                                  f'the releases as they are now')
-            if not send_cand['check_ok']:
-                raise Refused(f'{send} did not pass the signature check: {send_cand["check_says"]}')
-            upload, release_sha = parse_staged(send_cand)
-            # The request must fit the release's channel (189 refuses the others before they are queued; checked again
-            # here, as a request put straight into the table would not pass through it).
-            if (action == 'to_beta') != (channel_of(version) == 'beta'):
-                raise Refused(f'{version} is a {channel_of(version)} release - "{what}" is not for it')
-            open_rollout = db("SELECT coalesce((SELECT version FROM public.release_rollouts "
-                              "WHERE channel = 'stable' AND finished_at IS NULL LIMIT 1), '');")
-            if action == 'pull_back' and open_rollout:
-                raise Refused(f'{open_rollout} is being sent in steps - withdraw it (or give it to everyone) before a '
-                              f'pull back')
+            send_cand, send, upload, release_sha, open_rollout = what_is_sent(req)
             result = runner.order(action, version, upload, release_sha, open_rollout, on_look=look.runner)
             look.runner(True, result)
             places = result.get('places') if isinstance(result.get('places'), dict) else {}
@@ -1657,8 +1785,11 @@ def cmd_run():
     except Refused as e:
         ok, says = False, str(e)
     db(f'SELECT private.release_job_finish({rid}, {"true" if ok else "false"}, {sql_text(says)});')
-    log(f'request {rid}: {"DONE" if ok else "FAILED"} - {says}')
-    mail(f'TagPulse release {version}: {"done" if ok else "FAILED"} ({what})', says)
+    # The server judged it (315): a send that lacks only the spare copy is done. Said here in its own words.
+    done = ok or db(f'SELECT status FROM public.release_publish_requests WHERE id = {rid};') == 'done'
+    word = 'DONE' if ok else f'DONE, but {SPARE} FAILED' if done else 'FAILED'
+    log(f'request {rid}: {word} - {says}')
+    mail(f'TagPulse release {version}: {word} ({what})', says)
 
 
 def main():
