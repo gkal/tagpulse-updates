@@ -1,4 +1,6 @@
 ﻿# TagPulse Versions
+Mon 28-12-2026 08:02 - v0.7.54b (stable) fixes on drives problems
+
 Sun 27-12-2026 15:05 - v0.7.53b (stable) fixes on clone pcs
 
 Fri 25-12-2026 12:21 - v0.7.52b (stable) new windows alerts added
@@ -1741,6 +1743,7 @@ Sat 27/09/2025 16:34 - v0.1.1 (stable) UI Improvements and bug fixes
 
 
 Sat 27/09/2025 16:31 - v0.1.1 (stable) UI Improvements and bug fixes
+
 
 
 
