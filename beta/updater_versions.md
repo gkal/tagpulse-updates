@@ -1,4 +1,6 @@
 ﻿# TagPulse Versions
+Tue 29-12-2026 12:33 - v0.7.57b (stable) fixes on laptop batteries indicators
+
 Mon 28-12-2026 19:23 - v0.7.56b (stable) better bandwith measures
 
 Mon 28-12-2026 15:59 - v0.7.55b (stable) fixes on lighter cpu usage
@@ -1747,6 +1749,7 @@ Sat 27/09/2025 16:34 - v0.1.1 (stable) UI Improvements and bug fixes
 
 
 Sat 27/09/2025 16:31 - v0.1.1 (stable) UI Improvements and bug fixes
+
 
 
 
