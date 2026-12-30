@@ -1,9 +1,9 @@
 ﻿{
-    "version":  "0.7.58b",
+    "version":  "0.7.59b",
     "channel":  "beta",
-    "url":  "packages-v2/tagpulse-0.7.58b.zip",
-    "sha256":  "aa1f05cb679938cf8ceaff465c189cfe23867a072978101d2df81f9da58928eb",
-    "size":  52745667,
+    "url":  "packages-v2/tagpulse-0.7.59b.zip",
+    "sha256":  "756faf45a1c343d481162778174c3dde0279318d6b310701c439dcf91c5e50ae",
+    "size":  52769697,
     "files":  {
                   "spdlog.dll":  291552,
                   "jsoncpp.dll":  210656,
@@ -13,7 +13,7 @@
                   "cares.dll":  206048,
                   "vcruntime140_1.dll":  49792,
                   "libcrypto-3-x64.dll":  5251296,
-                  "smartctl64.exe":  1173104,
+                  "smartctl64.exe":  1173112,
                   "libprotobuf.dll":  13012192,
                   "msvcp140.dll":  557728,
                   "libssl-3-x64.dll":  871648,
@@ -21,13 +21,13 @@
                   "zlib1.dll":  96992,
                   "abseil_dll.dll":  1918176,
                   "PawnIOLib.dll":  23944,
-                  "TagPulseService.exe":  19608176,
+                  "TagPulseService.exe":  19634800,
                   "libcdi64.dll":  527584,
                   "msvcp140_atomic_wait.dll":  50304,
-                  "TagPulse.exe":  2503280,
-                  "TagPulseUpdater_v2.exe":  3509368,
+                  "TagPulse.exe":  2503288,
+                  "TagPulseUpdater_v2.exe":  3527288,
                   "fmt.dll":  136416,
-                  "TagPulseLauncher.exe":  273520,
+                  "TagPulseLauncher.exe":  273528,
                   "re2.dll":  1236704
               }
 }
