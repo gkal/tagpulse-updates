@@ -1,4 +1,10 @@
 ﻿# TagPulse Versions
+Fri 01-01-2027 09:46 - v0.7.63b (stable) clearer alerts
+
+Fri 01-01-2027 06:14 - v0.7.62b (stable) clearer alerts
+
+Thu 31-12-2026 07:55 - v0.7.61b (stable) fixes for AV detection
+
 Wed 30-12-2026 16:28 - v0.7.60b (stable) av improvments
 
 Wed 30-12-2026 14:41 - v0.7.59b (stable) network hung fixes
@@ -1755,6 +1761,9 @@ Sat 27/09/2025 16:34 - v0.1.1 (stable) UI Improvements and bug fixes
 
 
 Sat 27/09/2025 16:31 - v0.1.1 (stable) UI Improvements and bug fixes
+
+
+
 
 
 
